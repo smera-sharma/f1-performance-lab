@@ -1,0 +1,64 @@
+# Python virtual environment
+backend/.venv/
+
+# Python caching & bytecode
+**/__pycache__/
+**/*.py[cod]
+**/*$py.class
+
+# Jupyter Notebook checkpoints
+.ipynb_checkpoints/
+
+# Environments and Secrets
+.env
+.venv
+env/
+venv/
+ENV/
+
+# Data directories (ignore files, keep directories via .gitkeep if wanted)
+data/raw/*
+!data/raw/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+
+# OS/IDE specific files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Generated pipeline data
+data/bronze/*
+data/silver/*
+data/gold/*
+data/processed/*
+!data/bronze/.gitkeep
+!data/silver/.gitkeep
+!data/gold/.gitkeep
+
+# Databases and generated data files
+*.duckdb
+*.db
+*.parquet
+
+# Test and build artifacts
+.pytest_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Additional local caches and databases
+*.sqlite
+*.sqlite3
+*.ff1pkl
+*.log
+
+# Environment-specific secrets
+.env.*
+!.env.example
+
+# Streamlit secrets
+.streamlit/secrets.toml

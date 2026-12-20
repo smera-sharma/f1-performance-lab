@@ -1,0 +1,9 @@
+[project]
+name = "f1pipe"
+version = "0.1.0"
+description = "Historical Formula 1 data engineering and driver rating pipeline."
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
