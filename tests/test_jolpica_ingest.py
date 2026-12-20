@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import email.utils
 import io
 import json
 import sys
 import tempfile
 import unittest
 import urllib.error
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,6 +22,7 @@ if str(SRC_DIR) not in sys.path:
 from f1pipe.config import get_config
 from f1pipe.ingest.jolpica_ingest import (
     BRONZE_LAPS_COLUMNS,
+    MIN_REQUEST_DELAY_SECONDS,
     JolpicaCalendarRace,
     JolpicaIngestError,
     build_calendar_url,
@@ -228,9 +230,9 @@ class TestJolpicaIngest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg = get_config(tmp)
-            with patch(
-                "f1pipe.ingest.jolpica_ingest.urllib.request.urlopen",
-                side_effect=fake_urlopen,
+            with (
+                patch("f1pipe.ingest.jolpica_ingest.urllib.request.urlopen", side_effect=fake_urlopen),
+                patch("f1pipe.ingest.jolpica_ingest.time.sleep") as mock_sleep,
             ):
                 artifact = ingest_round_laps(2024, 8, config=cfg)
 
@@ -240,6 +242,8 @@ class TestJolpicaIngest(unittest.TestCase):
             self.assertEqual(artifact.pages_fetched, 2)
             self.assertEqual(artifact.total_records_retrieved, 102)
             self.assertEqual(artifact.unique_records, 102)
+            self.assertEqual(mock_sleep.call_count, 1)
+            self.assertAlmostEqual(mock_sleep.call_args.args[0], MIN_REQUEST_DELAY_SECONDS, delta=0.05)
 
             con = duckdb.connect()
             try:
@@ -285,9 +289,9 @@ class TestJolpicaIngest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg = get_config(tmp)
-            with patch(
-                "f1pipe.ingest.jolpica_ingest.urllib.request.urlopen",
-                side_effect=fake_urlopen,
+            with (
+                patch("f1pipe.ingest.jolpica_ingest.urllib.request.urlopen", side_effect=fake_urlopen),
+                patch("f1pipe.ingest.jolpica_ingest.time.sleep"),
             ):
                 artifact = ingest_round_laps(2024, 8, config=cfg)
 
@@ -341,13 +345,17 @@ class TestJolpicaIngest(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as tmp:
             cfg = get_config(tmp)
-            with patch(
-                "f1pipe.ingest.jolpica_ingest.urllib.request.urlopen",
-                side_effect=http_err,
+            with (
+                patch("f1pipe.ingest.jolpica_ingest.urllib.request.urlopen", side_effect=http_err),
+                patch("f1pipe.ingest.jolpica_ingest.time.sleep") as mock_sleep,
             ):
                 with self.assertRaises(JolpicaIngestError) as ctx:
                     ingest_round_laps(2024, 8, config=cfg)
             self.assertIn("503", str(ctx.exception))
+            self.assertEqual(
+    [c.args[0] for c in mock_sleep.call_args_list],
+    [MIN_REQUEST_DELAY_SECONDS, 2.0, 4.0],
+)
 
     def test_malformed_and_missing_fields_raise(self) -> None:
         bad_payloads = [
@@ -500,6 +508,7 @@ class TestJolpicaIngest(unittest.TestCase):
                 patch("f1pipe.ingest.jolpica_ingest.time.sleep") as mock_sleep,
             ):
                 # Round 3 is on 2024-03-24, so as_of_date=2024-03-10 skips Round 3
+                # Passing 0.25 must still enforce MIN_REQUEST_DELAY_SECONDS (1.5s)
                 summary = ingest_season_laps(
                     2024,
                     config=cfg,
@@ -523,8 +532,17 @@ class TestJolpicaIngest(unittest.TestCase):
                 ],
             )
             for path in summary.output_paths:
-                self.assertTrue(path.is_file())
-            mock_sleep.assert_called_once_with(0.25)
+                          self.assertTrue(path.is_file())
+
+            # Calendar -> Round 1 and Round 1 -> Round 2
+            self.assertEqual(mock_sleep.call_count, 2)
+
+            for call in mock_sleep.call_args_list:
+                self.assertGreater(call.args[0], 0)
+                self.assertLessEqual(
+                    call.args[0],
+                    MIN_REQUEST_DELAY_SECONDS,
+                )
 
     def test_ingest_season_laps_reports_failure_and_allows_retry(self) -> None:
         calendar_payload = _make_calendar_payload(season=2024)
@@ -633,6 +651,266 @@ class TestJolpicaIngest(unittest.TestCase):
             output = stdout.getvalue()
             self.assertIn("INCOMPLETE", output)
             self.assertIn("--season 2024 --rounds 2", output)
+
+    def test_retry_429_numeric_retry_after_recovers_without_double_sleep(self) -> None:
+        payload = _make_payload(total=2)
+        calls = 0
+
+        def fake_urlopen(request, timeout=30.0):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise urllib.error.HTTPError(
+                    url=request.full_url,
+                    code=429,
+                    msg="Too Many Requests",
+                    hdrs={"Retry-After": "4"},
+                    fp=io.BytesIO(b""),
+                )
+            return _json_response(payload)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = get_config(tmp)
+            with (
+                patch("f1pipe.ingest.jolpica_ingest.urllib.request.urlopen", side_effect=fake_urlopen),
+                patch("f1pipe.ingest.jolpica_ingest.time.sleep") as mock_sleep,
+            ):
+                artifact = ingest_round_laps(2024, 8, config=cfg)
+
+            self.assertEqual(calls, 2)
+            self.assertEqual(artifact.unique_records, 2)
+            # Only the Retry-After sleep (4.0s), no extra 1.5s stacked before the retry
+            mock_sleep.assert_called_once_with(4.0)
+
+    def test_retry_429_http_date_retry_after_recovers(self) -> None:
+        payload = _make_payload(total=2)
+        retry_dt = datetime.now(timezone.utc) + timedelta(seconds=5)
+        retry_http_date = email.utils.format_datetime(retry_dt, usegmt=True)
+        calls = 0
+
+        def fake_urlopen(request, timeout=30.0):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise urllib.error.HTTPError(
+                    url=request.full_url,
+                    code=429,
+                    msg="Too Many Requests",
+                    hdrs={"Retry-After": retry_http_date},
+                    fp=io.BytesIO(b""),
+                )
+            return _json_response(payload)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = get_config(tmp)
+            with (
+                patch("f1pipe.ingest.jolpica_ingest.urllib.request.urlopen", side_effect=fake_urlopen),
+                patch("f1pipe.ingest.jolpica_ingest.time.sleep") as mock_sleep,
+            ):
+                artifact = ingest_round_laps(2024, 8, config=cfg)
+
+            self.assertEqual(calls, 2)
+            self.assertEqual(artifact.unique_records, 2)
+            self.assertEqual(mock_sleep.call_count, 1)
+            self.assertGreaterEqual(mock_sleep.call_args.args[0], 3.0)
+            self.assertLessEqual(mock_sleep.call_args.args[0], 6.0)
+
+    def test_retry_5xx_recovery_and_exhausted_retries(self) -> None:
+        payload = _make_payload(total=2)
+        calls = 0
+
+        def fake_recover(request, timeout=30.0):
+            nonlocal calls
+            calls += 1
+            if calls <= 2:
+                raise urllib.error.HTTPError(
+                    url=request.full_url,
+                    code=503,
+                    msg="Service Unavailable",
+                    hdrs=None,
+                    fp=io.BytesIO(b""),
+                )
+            return _json_response(payload)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = get_config(tmp)
+            with (
+                patch("f1pipe.ingest.jolpica_ingest.urllib.request.urlopen", side_effect=fake_recover),
+                patch("f1pipe.ingest.jolpica_ingest.time.sleep") as mock_sleep,
+            ):
+                artifact = ingest_round_laps(2024, 8, config=cfg, max_retries=3)
+
+            self.assertEqual(calls, 3)
+            self.assertEqual(artifact.unique_records, 2)
+            self.assertEqual(
+    [c.args[0] for c in mock_sleep.call_args_list],
+    [MIN_REQUEST_DELAY_SECONDS, 2.0],
+)
+
+        exhaust_calls = 0
+
+        def fake_always_502(request, timeout=30.0):
+            nonlocal exhaust_calls
+            exhaust_calls += 1
+            raise urllib.error.HTTPError(
+                url=request.full_url,
+                code=502,
+                msg="Bad Gateway",
+                hdrs=None,
+                fp=io.BytesIO(b""),
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = get_config(tmp)
+            with (
+                patch("f1pipe.ingest.jolpica_ingest.urllib.request.urlopen", side_effect=fake_always_502),
+                patch("f1pipe.ingest.jolpica_ingest.time.sleep") as mock_sleep,
+            ):
+                with self.assertRaises(JolpicaIngestError) as ctx:
+                    ingest_round_laps(2024, 8, config=cfg, max_retries=3)
+
+            self.assertEqual(exhaust_calls, 4)
+            self.assertIn("502", str(ctx.exception))
+            self.assertEqual(
+    [c.args[0] for c in mock_sleep.call_args_list],
+    [MIN_REQUEST_DELAY_SECONDS, 2.0, 4.0],
+)
+    def test_retry_timeout_recovery_and_exhausted_retries(self) -> None:
+        payload = _make_payload(total=2)
+        calls = 0
+
+        def fake_timeout_then_ok(request, timeout=30.0):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise TimeoutError("timed out")
+            return _json_response(payload)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = get_config(tmp)
+            with (
+                patch("f1pipe.ingest.jolpica_ingest.urllib.request.urlopen", side_effect=fake_timeout_then_ok),
+                patch("f1pipe.ingest.jolpica_ingest.time.sleep") as mock_sleep,
+            ):
+                artifact = ingest_round_laps(2024, 8, config=cfg, max_retries=3)
+
+            self.assertEqual(calls, 2)
+            self.assertEqual(artifact.unique_records, 2)
+            mock_sleep.assert_called_once_with(MIN_REQUEST_DELAY_SECONDS)
+
+        exhaust_calls = 0
+
+        def fake_always_timeout(request, timeout=30.0):
+            nonlocal exhaust_calls
+            exhaust_calls += 1
+            raise TimeoutError("timed out")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = get_config(tmp)
+            with (
+                patch("f1pipe.ingest.jolpica_ingest.urllib.request.urlopen", side_effect=fake_always_timeout),
+                patch("f1pipe.ingest.jolpica_ingest.time.sleep") as mock_sleep,
+            ):
+                with self.assertRaises(JolpicaIngestError) as ctx:
+                    ingest_round_laps(2024, 8, config=cfg, max_retries=3)
+
+            self.assertEqual(exhaust_calls, 4)
+            self.assertIn("timed out", str(ctx.exception))
+            self.assertEqual(
+    [c.args[0] for c in mock_sleep.call_args_list],
+    [MIN_REQUEST_DELAY_SECONDS, 2.0, 4.0],
+)
+    def test_http_404_fails_immediately_without_retry(self) -> None:
+        calls = 0
+
+        def fake_404(request, timeout=30.0):
+            nonlocal calls
+            calls += 1
+            raise urllib.error.HTTPError(
+                url=request.full_url,
+                code=404,
+                msg="Not Found",
+                hdrs=None,
+                fp=io.BytesIO(b""),
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = get_config(tmp)
+            with (
+                patch("f1pipe.ingest.jolpica_ingest.urllib.request.urlopen", side_effect=fake_404),
+                patch("f1pipe.ingest.jolpica_ingest.time.sleep") as mock_sleep,
+            ):
+                with self.assertRaises(JolpicaIngestError) as ctx:
+                    ingest_round_laps(2024, 8, config=cfg, max_retries=3)
+
+            self.assertEqual(calls, 1)
+            mock_sleep.assert_not_called()
+            self.assertIn("404", str(ctx.exception))
+
+    def test_all_existing_rounds_skip_existing_is_complete_success(self) -> None:
+        calendar_payload = _make_calendar_payload(season=2024)
+
+        def fake_urlopen(request, timeout=30.0):
+            if request.full_url.endswith("/f1/2024.json"):
+                return _json_response(calendar_payload)
+            raise AssertionError(f"Should not fetch laps when all rounds exist: {request.full_url}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = get_config(tmp)
+            for rnd in (1, 2, 3):
+                path = round_output_dir(cfg.bronze_dir, 2024, rnd) / "laps.parquet"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"existing-parquet")
+
+            stdout = io.StringIO()
+            with (
+                patch("f1pipe.ingest.jolpica_ingest.get_config", return_value=cfg),
+                patch("f1pipe.ingest.jolpica_ingest.urllib.request.urlopen", side_effect=fake_urlopen),
+                patch("sys.stdout", stdout),
+            ):
+                summary = ingest_season_laps(
+                    2024,
+                    config=cfg,
+                    as_of_date=date(2024, 4, 1),
+                    skip_existing=True,
+                )
+                self.assertTrue(summary.is_complete_success)
+                self.assertEqual(summary.attempted_rounds, [])
+                self.assertEqual(summary.failed_rounds, [])
+                self.assertEqual(summary.skipped_rounds, [1, 2, 3])
+
+                exit_code = main(["--season", "2024", "--all-rounds", "--skip-existing"])
+
+            self.assertEqual(exit_code, 0)
+            self.assertIn("COMPLETE SUCCESS", stdout.getvalue())
+
+    def test_atomic_parquet_replace_and_cleanup_on_failure(self) -> None:
+        payload = _make_payload(total=2)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = get_config(tmp)
+            out_dir = round_output_dir(cfg.bronze_dir, 2024, 8)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            target = out_dir / "laps.parquet"
+            target.write_bytes(b"ORIGINAL_VALID_PARQUET")
+
+            # Simulate write failure: original file must remain untouched and temp files cleaned up
+            with (
+                patch("f1pipe.ingest.jolpica_ingest.urllib.request.urlopen", return_value=_json_response(payload)),
+                patch("f1pipe.ingest.jolpica_ingest.write_bronze_parquet", side_effect=RuntimeError("disk write failed")),
+            ):
+                with self.assertRaises(RuntimeError):
+                    ingest_round_laps(2024, 8, config=cfg)
+
+            self.assertEqual(target.read_bytes(), b"ORIGINAL_VALID_PARQUET")
+            self.assertEqual(list(out_dir.glob("*.tmp.parquet")), [])
+
+            # Successful write atomically replaces the file and leaves no temp files
+            with patch("f1pipe.ingest.jolpica_ingest.urllib.request.urlopen", return_value=_json_response(payload)):
+                artifact = ingest_round_laps(2024, 8, config=cfg)
+
+            self.assertEqual(artifact.output_path, target)
+            self.assertNotEqual(target.read_bytes(), b"ORIGINAL_VALID_PARQUET")
+            self.assertEqual(list(out_dir.glob("*.tmp.parquet")), [])
 
 
 if __name__ == "__main__":

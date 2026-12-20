@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import email.utils
 import json
 import logging
+import math
+import os
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -28,7 +32,13 @@ JOLPICA_LAPS_URL_TEMPLATE = (
 )
 PAGE_LIMIT = 100
 DEFAULT_TIMEOUT_SECONDS = 30.0
-DEFAULT_REQUEST_DELAY_SECONDS = 0.25
+MIN_REQUEST_DELAY_SECONDS = 1.5
+DEFAULT_REQUEST_DELAY_SECONDS = 1.5
+DEFAULT_MAX_RETRIES = 3
+DEFAULT_BACKOFF_BASE_SECONDS = 1.0
+DEFAULT_BACKOFF_FACTOR = 2.0
+DEFAULT_MAX_BACKOFF_SECONDS = 30.0
+RETRYABLE_HTTP_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 USER_AGENT = "f1-performance-lab/0.1.0"
 
 BRONZE_LAPS_COLUMNS = [
@@ -101,8 +111,8 @@ class SeasonIngestSummary:
 
     @property
     def is_complete_success(self) -> bool:
-        """Return True only when no rounds failed and at least one round succeeded."""
-        return len(self.failed_rounds) == 0 and len(self.succeeded_rounds) > 0
+        """Return True when no rounds failed and at least one completed round exists."""
+        return len(self.failed_rounds) == 0 and self.completed_calendar_rounds > 0
 
 
 def _utc_now_iso() -> str:
@@ -135,58 +145,198 @@ def build_laps_url(
     )
 
 
-def _fetch_json(url: str, *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> dict[str, Any]:
-    """Fetch and decode one JSON object from the Jolpica API."""
-    request = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/json",
-            "User-Agent": USER_AGENT,
-        },
-        method="GET",
+class _RequestPacer:
+    """Tracks inter-request timing so consecutive API requests honor a minimum delay."""
+
+    def __init__(self, min_interval_seconds: float) -> None:
+        self.min_interval = max(float(min_interval_seconds), MIN_REQUEST_DELAY_SECONDS)
+        self._has_requested = False
+        self._last_request_at: float | None = None
+
+    def wait_before_request(self) -> None:
+        if not self._has_requested:
+            return
+        elapsed = 0.0
+        if self._last_request_at is not None:
+            elapsed = max(0.0, time.monotonic() - self._last_request_at)
+        remaining = self.min_interval - elapsed
+        if remaining > 0:
+            time.sleep(remaining)
+
+    def mark_request_finished(self) -> None:
+        self._has_requested = True
+        self._last_request_at = time.monotonic()
+
+
+def _is_retryable_status(status: int) -> bool:
+    return status == 429 or 500 <= status < 600
+
+
+def _parse_retry_after(
+    headers: Any,
+    *,
+    max_backoff: float = DEFAULT_MAX_BACKOFF_SECONDS,
+    now: datetime | None = None,
+) -> float | None:
+    """Parse an HTTP Retry-After header as seconds or an HTTP-date."""
+    if headers is None:
+        return None
+    raw_value = headers.get("Retry-After")
+    if raw_value is None:
+        return None
+
+    text = str(raw_value).strip()
+    if not text:
+        return None
+
+    try:
+        seconds = float(text)
+    except ValueError:
+        seconds = None
+
+    if seconds is not None:
+        if not math.isfinite(seconds):
+            return None
+        return min(max(seconds, 0.0), max_backoff)
+
+    try:
+        retry_dt = email.utils.parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return None
+
+    if retry_dt is None:
+        return None
+    if retry_dt.tzinfo is None:
+        retry_dt = retry_dt.replace(tzinfo=timezone.utc)
+
+    current = now or datetime.now(timezone.utc)
+    delta = (retry_dt - current).total_seconds()
+    return min(max(delta, 0.0), max_backoff)
+
+
+
+def _compute_retry_delay(
+    attempt: int,
+    *,
+    backoff_base: float,
+    backoff_factor: float,
+    max_backoff: float,
+    retry_after: float | None = None,
+) -> float:
+    backoff = min(
+        max(backoff_base * (backoff_factor ** attempt), MIN_REQUEST_DELAY_SECONDS),
+        max_backoff,
     )
 
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            status = getattr(response, "status", 200)
-            if status is not None and int(status) >= 400:
-                raise JolpicaIngestError(
-                    f"Jolpica API returned HTTP {status} for {url}"
-                )
-            raw_bytes = response.read()
-    except urllib.error.HTTPError as exc:
-        raise JolpicaIngestError(
-            f"Jolpica API HTTP error {exc.code} for {url}: {exc.reason}"
-        ) from exc
-    except urllib.error.URLError as exc:
-        raise JolpicaIngestError(
-            f"Jolpica API request failed for {url}: {exc.reason}"
-        ) from exc
-    except TimeoutError as exc:
-        raise JolpicaIngestError(
-            f"Jolpica API request timed out after {timeout}s for {url}"
-        ) from exc
-    except OSError as exc:
-        raise JolpicaIngestError(
-            f"Jolpica API network error for {url}: {exc}"
-        ) from exc
+    if retry_after is not None:
+        return min(max(retry_after, backoff), max_backoff)
 
-    if not raw_bytes or not raw_bytes.strip():
-        raise JolpicaIngestError(f"Empty response body received from {url}")
+    return backoff
 
-    try:
-        payload = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise JolpicaIngestError(
-            f"Malformed JSON payload received from {url}: {exc}"
-        ) from exc
 
-    if not isinstance(payload, dict):
-        raise JolpicaIngestError(
-            f"Expected JSON object at root of Jolpica response from {url}"
+
+def _fetch_json(
+    url: str,
+    *,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    backoff_base: float = DEFAULT_BACKOFF_BASE_SECONDS,
+    backoff_factor: float = DEFAULT_BACKOFF_FACTOR,
+    max_backoff: float = DEFAULT_MAX_BACKOFF_SECONDS,
+) -> dict[str, Any]:
+    """Fetch and decode one JSON object from the Jolpica API with bounded retries."""
+    attempts = max(0, int(max_retries)) + 1
+
+    for attempt in range(attempts):
+        request = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/json",
+                "User-Agent": USER_AGENT,
+            },
+            method="GET",
         )
+        retry_after: float | None = None
+        last_error_msg: str | None = None
+        last_exc: Exception | None = None
 
-    return payload
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                status = getattr(response, "status", 200)
+                if status is not None and int(status) >= 400:
+                    status_code = int(status)
+                    msg = f"Jolpica API returned HTTP {status_code} for {url}"
+                    if not _is_retryable_status(status_code) or attempt >= attempts - 1:
+                        raise JolpicaIngestError(msg)
+                    retry_after = _parse_retry_after(
+                        getattr(response, "headers", None),
+                        max_backoff=max_backoff,
+                    )
+                    last_error_msg = msg
+                else:
+                    raw_bytes = response.read()
+        except urllib.error.HTTPError as exc:
+            msg = f"Jolpica API HTTP error {exc.code} for {url}: {exc.reason}"
+            if not _is_retryable_status(int(exc.code)) or attempt >= attempts - 1:
+                raise JolpicaIngestError(msg) from exc
+            retry_after = _parse_retry_after(exc.headers, max_backoff=max_backoff)
+            last_error_msg = msg
+            last_exc = exc
+        except urllib.error.URLError as exc:
+            msg = f"Jolpica API request failed for {url}: {exc.reason}"
+            if attempt >= attempts - 1:
+                raise JolpicaIngestError(msg) from exc
+            last_error_msg = msg
+            last_exc = exc
+        except TimeoutError as exc:
+            msg = f"Jolpica API request timed out after {timeout}s for {url}"
+            if attempt >= attempts - 1:
+                raise JolpicaIngestError(msg) from exc
+            last_error_msg = msg
+            last_exc = exc
+        except OSError as exc:
+            msg = f"Jolpica API network error for {url}: {exc}"
+            if attempt >= attempts - 1:
+                raise JolpicaIngestError(msg) from exc
+            last_error_msg = msg
+            last_exc = exc
+
+        if last_error_msg is not None:
+            delay = _compute_retry_delay(
+                attempt,
+                backoff_base=backoff_base,
+                backoff_factor=backoff_factor,
+                max_backoff=max_backoff,
+                retry_after=retry_after,
+            )
+            logger.warning(
+                "%s (attempt %d/%d); retrying in %.2fs",
+                last_error_msg,
+                attempt + 1,
+                attempts,
+                delay,
+            )
+            time.sleep(delay)
+            continue
+
+        if not raw_bytes or not raw_bytes.strip():
+            raise JolpicaIngestError(f"Empty response body received from {url}")
+
+        try:
+            payload = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise JolpicaIngestError(
+                f"Malformed JSON payload received from {url}: {exc}"
+            ) from exc
+
+        if not isinstance(payload, dict):
+            raise JolpicaIngestError(
+                f"Expected JSON object at root of Jolpica response from {url}"
+            )
+
+        return payload
+
+    raise JolpicaIngestError(f"Jolpica API request failed for {url}") from last_exc
 
 
 def fetch_laps_page(
@@ -196,10 +346,11 @@ def fetch_laps_page(
     offset: int = 0,
     limit: int = PAGE_LIMIT,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    max_retries: int = DEFAULT_MAX_RETRIES,
 ) -> dict[str, Any]:
     """Fetch and decode one JSON page from the Jolpica lap timings endpoint."""
     url = build_laps_url(season, round_number, limit=limit, offset=offset)
-    return _fetch_json(url, timeout=timeout)
+    return _fetch_json(url, timeout=timeout, max_retries=max_retries)
 
 
 def _parse_non_negative_int(value: Any, field_name: str) -> int:
@@ -330,10 +481,18 @@ def fetch_season_calendar(
     season: int,
     *,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    _pacer: _RequestPacer | None = None,
 ) -> list[JolpicaCalendarRace]:
     """Fetch and parse the race calendar for a championship season from Jolpica."""
     url = build_calendar_url(season)
-    payload = _fetch_json(url, timeout=timeout)
+    if _pacer is not None:
+        _pacer.wait_before_request()
+    try:
+        payload = _fetch_json(url, timeout=timeout, max_retries=max_retries)
+    finally:
+        if _pacer is not None:
+            _pacer.mark_request_finished()
 
     mr_data = payload.get("MRData")
     if not isinstance(mr_data, dict):
@@ -406,6 +565,8 @@ def fetch_round_laps(
     *,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     request_delay: float = DEFAULT_REQUEST_DELAY_SECONDS,
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    _pacer: _RequestPacer | None = None,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Fetch, paginate, flatten, deduplicate, and validate all Jolpica lap timings for a race."""
     ingested_at = _utc_now_iso()
@@ -416,18 +577,21 @@ def fetch_round_laps(
     event_name: str | None = None
     circuit_id: str | None = None
     records_by_key: dict[tuple[int, int, int, str], dict[str, Any]] = {}
+    pacer = _pacer or _RequestPacer(request_delay)
 
     while True:
-        if pages_fetched > 0 and request_delay > 0:
-            time.sleep(request_delay)
-
-        payload = fetch_laps_page(
-            season,
-            round_number,
-            offset=offset,
-            limit=PAGE_LIMIT,
-            timeout=timeout,
-        )
+        pacer.wait_before_request()
+        try:
+            payload = fetch_laps_page(
+                season,
+                round_number,
+                offset=offset,
+                limit=PAGE_LIMIT,
+                timeout=timeout,
+                max_retries=max_retries,
+            )
+        finally:
+            pacer.mark_request_finished()
         pages_fetched += 1
 
         page_total, page_event_name, page_circuit_id, keyed_rows = _parse_laps_page(
@@ -482,6 +646,31 @@ def fetch_round_laps(
     return df, summary
 
 
+def _write_parquet_atomic(df: pd.DataFrame, output_path: Path) -> Path:
+    """Write a Bronze Parquet file via a temporary file and atomic os.replace."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=output_path.parent,
+        prefix=f".{output_path.stem}_",
+        suffix=".tmp.parquet",
+    )
+    os.close(fd)
+    temp_path = Path(tmp_name)
+
+    try:
+        written = write_bronze_parquet(df, temp_path)
+        if written is None or not temp_path.is_file():
+            raise JolpicaIngestError(
+                f"Failed to write temporary Bronze Parquet file at {temp_path}."
+            )
+        os.replace(temp_path, output_path)
+    except BaseException:
+        temp_path.unlink(missing_ok=True)
+        raise
+
+    return output_path
+
+
 def ingest_round_laps(
     season: int,
     round_number: int,
@@ -489,6 +678,8 @@ def ingest_round_laps(
     config: PipelineConfig | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     request_delay: float = DEFAULT_REQUEST_DELAY_SECONDS,
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    _pacer: _RequestPacer | None = None,
 ) -> IngestedJolpicaLapsArtifacts:
     """Ingest all Jolpica lap timings for a season/round and write Bronze Parquet."""
     cfg = config or get_config()
@@ -499,14 +690,12 @@ def ingest_round_laps(
         round_number,
         timeout=timeout,
         request_delay=request_delay,
+        max_retries=max_retries,
+        _pacer=_pacer,
     )
     out_dir = round_output_dir(cfg.bronze_dir, season, round_number)
     output_path = out_dir / "laps.parquet"
-    written = write_bronze_parquet(df, output_path)
-    if written is None:
-        raise JolpicaIngestError(
-            f"Failed to write Bronze Parquet for season={season} round={round_number}."
-        )
+    written = _write_parquet_atomic(df, output_path)
 
     return IngestedJolpicaLapsArtifacts(
         season=int(season),
@@ -527,6 +716,7 @@ def ingest_season_laps(
     config: PipelineConfig | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     request_delay: float = DEFAULT_REQUEST_DELAY_SECONDS,
+    max_retries: int = DEFAULT_MAX_RETRIES,
     as_of_date: date | None = None,
     rounds: Sequence[int] | None = None,
     skip_existing: bool = False,
@@ -534,8 +724,14 @@ def ingest_season_laps(
     """Ingest Jolpica lap timings for completed calendar rounds of a season."""
     cfg = config or get_config()
     cfg.ensure_directories()
+    pacer = _RequestPacer(request_delay)
 
-    calendar = fetch_season_calendar(season, timeout=timeout)
+    calendar = fetch_season_calendar(
+        season,
+        timeout=timeout,
+        max_retries=max_retries,
+        _pacer=pacer,
+    )
     reference_date = as_of_date or datetime.now(timezone.utc).date()
 
     completed_races = [race for race in calendar if race.date <= reference_date]
@@ -570,9 +766,6 @@ def ingest_season_laps(
             skipped_rounds.append(race.round)
             continue
 
-        if len(attempted_rounds) > 0 and request_delay > 0:
-            time.sleep(request_delay)
-
         attempted_rounds.append(race.round)
         try:
             artifact = ingest_round_laps(
@@ -581,6 +774,8 @@ def ingest_season_laps(
                 config=cfg,
                 timeout=timeout,
                 request_delay=request_delay,
+                max_retries=max_retries,
+                _pacer=pacer,
             )
             succeeded_rounds.append(artifact)
         except Exception as exc:
@@ -653,7 +848,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--delay",
         type=float,
         default=DEFAULT_REQUEST_DELAY_SECONDS,
-        help=f"Delay in seconds between API requests. Default: {DEFAULT_REQUEST_DELAY_SECONDS}.",
+        help=(
+            f"Minimum delay in seconds between consecutive API requests. "
+            f"Default and minimum: {MIN_REQUEST_DELAY_SECONDS}."
+        ),
+    )
+    parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=DEFAULT_MAX_RETRIES,
+        help=f"Maximum retry attempts for transient failures. Default: {DEFAULT_MAX_RETRIES}.",
     )
     return parser
 
@@ -669,6 +873,7 @@ def main(argv: list[str] | None = None) -> int:
             args.round_number,
             timeout=args.timeout,
             request_delay=args.delay,
+            max_retries=args.max_retries,
         )
         print(f"Season / Round:           {artifact.season} Round {artifact.round_number}")
         print(f"Event Name:               {artifact.event_name}")
@@ -682,6 +887,7 @@ def main(argv: list[str] | None = None) -> int:
         args.season,
         timeout=args.timeout,
         request_delay=args.delay,
+        max_retries=args.max_retries,
         rounds=args.rounds,
         skip_existing=args.skip_existing,
     )
