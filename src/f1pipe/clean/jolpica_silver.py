@@ -247,3 +247,65 @@ def clean_round_laps(
         round_number,
     )
     return _write_parquet_atomic(silver_df, output_path)
+
+def clean_season_laps(
+    season: int,
+    config=None,
+    review_threshold_seconds: float = DEFAULT_REVIEW_THRESHOLD_SECONDS,
+) -> list[Path]:
+    """Transform every available Jolpica Bronze round for one season."""
+    config = config or get_config()
+
+    bronze_season_dir = (
+        config.bronze_dir
+        / "jolpica"
+        / f"season={int(season)}"
+    )
+
+    if not bronze_season_dir.is_dir():
+        raise JolpicaSilverError(
+            f"No Bronze data found for season {season}: "
+            f"{bronze_season_dir}"
+        )
+
+    round_directories = sorted(
+        path
+        for path in bronze_season_dir.glob("round=*")
+        if path.is_dir()
+    )
+
+    if not round_directories:
+        raise JolpicaSilverError(
+            f"No Bronze round partitions found for season {season}."
+        )
+
+    output_paths = []
+
+    for round_directory in round_directories:
+        round_label = round_directory.name.removeprefix("round=")
+
+        try:
+            round_number = int(round_label)
+        except ValueError as exc:
+            raise JolpicaSilverError(
+                f"Invalid Bronze round directory: {round_directory}"
+            ) from exc
+
+        bronze_file = round_directory / "laps.parquet"
+
+        if not bronze_file.is_file():
+            raise JolpicaSilverError(
+                f"Bronze laps file missing: {bronze_file}"
+            )
+
+        output_path = clean_round_laps(
+            season=season,
+            round_number=round_number,
+            config=config,
+            review_threshold_seconds=review_threshold_seconds,
+        )
+
+        output_paths.append(output_path)
+
+    return output_paths
+

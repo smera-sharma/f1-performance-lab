@@ -18,6 +18,7 @@ if str(SRC_DIR) not in sys.path:
 from f1pipe.clean.jolpica_silver import (
     JolpicaSilverError,
     clean_round_laps,
+    clean_season_laps,
     round_silver_path,
     transform_bronze_laps,
 )
@@ -159,6 +160,51 @@ class TestJolpicaSilver(unittest.TestCase):
             self.assertEqual(len(silver), 3)
             self.assertIn("lap_time_seconds", silver.columns)
             self.assertNotIn("lap_time", silver.columns)
+
+    def test_batch_processes_all_available_rounds(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = get_config(temporary)
+
+            for round_number in (1, 8):
+                bronze_path = (
+                    config.bronze_dir
+                    / "jolpica"
+                    / "season=2024"
+                    / f"round={round_number:02d}"
+                    / "laps.parquet"
+                )
+                bronze_path.parent.mkdir(parents=True, exist_ok=True)
+                sample_bronze_data().assign(
+                    round_number=round_number
+                ).to_parquet(bronze_path, index=False)
+
+            outputs = clean_season_laps(2024, config=config)
+
+            self.assertEqual(len(outputs), 2)
+            self.assertTrue(all(path.is_file() for path in outputs))
+
+    def test_batch_rejects_missing_season(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = get_config(temporary)
+
+            with self.assertRaises(JolpicaSilverError):
+                clean_season_laps(2024, config=config)
+
+    def test_batch_rejects_round_without_laps_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = get_config(temporary)
+
+            round_dir = (
+                config.bronze_dir
+                / "jolpica"
+                / "season=2024"
+                / "round=01"
+            )
+            round_dir.mkdir(parents=True)
+
+            with self.assertRaises(JolpicaSilverError):
+                clean_season_laps(2024, config=config)
+
 
 
 if __name__ == "__main__":
