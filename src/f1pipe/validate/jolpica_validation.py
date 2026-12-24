@@ -33,6 +33,10 @@ class RoundValidationReport:
     silver_rows: int
     bronze_duplicate_records: int
     silver_duplicate_records: int
+    missing_driver_ids: int = 0
+    missing_lap_times: int = 0
+    invalid_lap_times: int = 0
+    invalid_quality_flags: int = 0
     issues: list[str] = field(default_factory=list)
 
     @property
@@ -69,6 +73,49 @@ def _count_duplicate_records(path: Path) -> int:
 
     return int(duckdb.sql(query).fetchall()[0][0])
 
+def _count_silver_quality_issues(path: Path) -> dict[str, int]:
+    """Count missing and invalid values in Silver lap data."""
+    escaped_path = path.as_posix().replace("'", "''")
+
+    query = f"""
+        SELECT
+            COUNT(*) FILTER (
+                WHERE driver_id IS NULL
+                   OR TRIM(driver_id) = ''
+            ) AS missing_driver_ids,
+
+            COUNT(*) FILTER (
+                WHERE lap_time_raw IS NULL
+                   OR TRIM(lap_time_raw) = ''
+            ) AS missing_lap_times,
+
+            COUNT(*) FILTER (
+                WHERE lap_time_raw IS NOT NULL
+                  AND TRIM(lap_time_raw) != ''
+                  AND (
+                      lap_time_seconds IS NULL
+                      OR lap_time_seconds <= 0
+                  )
+            ) AS invalid_lap_times,
+
+            COUNT(*) FILTER (
+                WHERE timing_quality_flag IS NULL
+                   OR timing_quality_flag NOT IN ('ok', 'review')
+            ) AS invalid_quality_flags
+
+        FROM read_parquet('{escaped_path}')
+    """
+
+    row = duckdb.sql(query).fetchall()[0]
+
+    return {
+        "missing_driver_ids": int(row[0]),
+        "missing_lap_times": int(row[1]),
+        "invalid_lap_times": int(row[2]),
+        "invalid_quality_flags": int(row[3]),
+    }
+
+
 
 def validate_round_layers(
     season: int,
@@ -104,11 +151,15 @@ def validate_round_layers(
 
     bronze_rows = _count_rows(bronze_path)
     silver_rows = _count_rows(silver_path)
-
     bronze_duplicates = _count_duplicate_records(bronze_path)
     silver_duplicates = _count_duplicate_records(silver_path)
-
+    quality_issues = _count_silver_quality_issues(silver_path)
     issues = []
+    for check_name, count in quality_issues.items():
+     if count > 0:
+        issues.append(
+            f"Silver contains {count} records with {check_name}."
+        )
 
     if bronze_rows != silver_rows:
         issues.append(
@@ -133,5 +184,9 @@ def validate_round_layers(
         silver_rows=silver_rows,
         bronze_duplicate_records=bronze_duplicates,
         silver_duplicate_records=silver_duplicates,
+        missing_driver_ids=quality_issues["missing_driver_ids"],
+missing_lap_times=quality_issues["missing_lap_times"],
+invalid_lap_times=quality_issues["invalid_lap_times"],
+invalid_quality_flags=quality_issues["invalid_quality_flags"],
         issues=issues,
     )
